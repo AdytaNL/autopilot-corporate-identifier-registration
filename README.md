@@ -1,5 +1,7 @@
 # Autopilot corporate identifier registration
 
+> Part of **[Autopilot V2: from box to desk](https://github.com/AdytaNL/autopilot-v2)**, a chain of five small parts that takes a new Windows laptop from the box to the desk.
+
 **Devices that go through Windows Autopilot device preparation add themselves to Intune's corporate
 device identifiers, without Intune credentials on the device.**
 A small client script reads manufacturer, model and serial number, signs the request and sends it to
