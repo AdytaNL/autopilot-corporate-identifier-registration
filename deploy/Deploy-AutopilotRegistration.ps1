@@ -23,8 +23,8 @@
       7. Deploys the function code from ..\function.
       8. Smoke test: sends a request with a wrong signature and expects HTTP 400
          (proves the function runs and is configured, without registering anything).
-         New role assignments can take up to 30 minutes before they work, so wait
-         30 minutes before the first real device test.
+         The storage role can take up to 10 minutes, a new Graph permission up to
+         several hours (managed identity token cache), before the first real device test.
       9. Writes a filled-in copy of the client script to -OutputFolder.
      10. With -AssignToGroupName: uploads that copy as an Intune platform script
          (SYSTEM, 64-bit), adds the group to its assignments, and deletes the local
@@ -267,13 +267,14 @@ try {
     # Reuse an existing Graph session for this tenant; only a session this script opened
     # is closed again at the end.
     $mgContext = Get-MgContext
-    $missingScopes = @($graphScopes | Where-Object { $mgContext -and $mgContext.Scopes -notcontains $_ })
+    # A ReadWrite permission includes its Read counterpart; app-only sessions list their application permissions here too.
+    $missingScopes = @($graphScopes | Where-Object { $mgContext -and $mgContext.Scopes -notcontains $_ -and $mgContext.Scopes -notcontains ($_ -replace '\.Read\.', '.ReadWrite.') })
     if (-not $mgContext -or $mgContext.TenantId -ne $TenantId -or $missingScopes) {
         Log-Info "Signing in to Microsoft Graph (scopes: $($graphScopes -join ', '))..."
         Connect-MgGraph -TenantId $TenantId -Scopes $graphScopes -NoWelcome -ErrorAction Stop
         $script:ConnectedGraph = $true
     } else {
-        Log-Info "Using the existing Microsoft Graph session ($($mgContext.Account))."
+        Log-Info "Using the existing Microsoft Graph session ($(if ($mgContext.Account) { $mgContext.Account } else { "app $($mgContext.AppName)" }))."
     }
 
     # -------------------------------------------------------------------
@@ -374,7 +375,8 @@ try {
     }
 
     $storageId = $storage.id
-    $roleAssignments = Invoke-Az -Arguments @('role', 'assignment', 'list', '--assignee', $principalId, '--scope', $storageId, '--role', $StorageRoleName, '-o', 'json')
+    $roleAssignments = # --assignee looks the identity up in Entra ID, which can lag behind; filter on the principal ID instead.
+    Invoke-Az -Arguments @('role', 'assignment', 'list', '--scope', $storageId, '--role', $StorageRoleName, '--query', "[?principalId=='$principalId']", '-o', 'json')
     if ($roleAssignments -and @($roleAssignments).Count -gt 0) {
         Log-Info "Role '$StorageRoleName' already assigned."
     } else {
@@ -441,7 +443,7 @@ try {
     # 8. Smoke test (wrong signature, expect HTTP 400, nothing is registered)
     # -------------------------------------------------------------------
     $payload = '{"manufacturer":"SmokeTest","model":"SmokeTest","serialNumber":"SMOKETEST",' +
-               '"timestampUtc":"' + [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss') + 'Z","nonce":"' + [guid]::NewGuid().Guid + '"}'
+               '"timestampUtc":"' + [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss', [cultureinfo]::InvariantCulture) + 'Z","nonce":"' + [guid]::NewGuid().Guid + '"}'
     $body = @{ payload = $payload; signature = (Get-HmacHex -Secret (New-SharedSecret) -Text $payload) } | ConvertTo-Json -Compress
     $smokeOk = $false
     for ($i = 1; $i -le $SmokeTestAttempts -and -not $smokeOk; $i++) {
@@ -462,7 +464,7 @@ try {
         }
     }
     if (-not $smokeOk) { Stop-Deployment "Smoke test did not pass. Check the function in the Azure portal (Log stream / Application Insights)." }
-    Log-Info "Note: the storage role and Graph permission can take up to 30 minutes to become active."
+    Log-Info "Note: the storage role can take up to 10 minutes and the Graph permission up to several hours to become active (docs/SETUP.md, step 8)."
 
     # -------------------------------------------------------------------
     # 9. Client script with the settings filled in

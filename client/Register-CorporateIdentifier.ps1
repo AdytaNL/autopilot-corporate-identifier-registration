@@ -11,7 +11,7 @@
     The device never holds Graph or Intune credentials.
 
     Deploy as an Intune platform script (run as SYSTEM, 64-bit) assigned to the
-    device group of your Autopilot device preparation profile.
+    device group of your Autopilot device preparation policy.
 
 .NOTES
     Fill in the three settings below. Keep the shared secret and function key out
@@ -26,6 +26,7 @@ $FunctionKey  = '<function-key>'
 $SharedSecret = '<shared-secret>'          # same value as AUTOPILOT_SHARED_SECRET
 $MaxRetries   = 5
 $RetryDelay   = 30
+$RequestTimeoutSec = 240   # per attempt; Azure Functions end an HTTP request after 230 s
 
 # -----------------------------------------------------------------------
 # Logging (Intune-aware: fixed log name when Intune runs the script under a GUID name)
@@ -193,7 +194,7 @@ while ($attempt -lt $MaxRetries -and -not $success) {
     Log-Info "Attempt $attempt of $MaxRetries..."
 
     try {
-        $timestamp = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss') + 'Z'
+        $timestamp = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss', [cultureinfo]::InvariantCulture) + 'Z'
         $nonce     = [guid]::NewGuid().Guid
 
         # ConvertTo-Json escapes quotes and backslashes in WMI values; the signature
@@ -224,6 +225,7 @@ while ($attempt -lt $MaxRetries -and -not $success) {
             -Method  Post `
             -Headers $headers `
             -Body    ([System.Text.Encoding]::UTF8.GetBytes($body)) `
+            -TimeoutSec $RequestTimeoutSec `
             -ErrorAction Stop
 
         $code       = $response.code

@@ -3,9 +3,9 @@
 There are two ways to set this up. Both end in the same place.
 
 - **Option A: one script.** Run `deploy/Deploy-AutopilotRegistration.ps1`. It creates and configures
-  everything, tests it, and can upload the client script to Intune for you.
+  everything, runs a first check, and can upload the client script to Intune for you.
 - **Option B: by hand.** Follow the steps below if you want to see and control every step, or if your
-  organisation requires changes to go through its own tooling.
+  organization requires changes to go through its own tooling.
 
 ## Before you start (both options)
 
@@ -16,7 +16,7 @@ There are two ways to set this up. Both end in the same place.
 | Privileged Role Administrator or Global Administrator in Entra ID | To grant a Graph application permission to the managed identity |
 | Intune Administrator | To upload and assign the platform script |
 | PowerShell 7.2 or later, [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.60 or later and the module `Microsoft.Graph.Authentication` | The tools the steps use |
-| An Entra ID device group for the client script | Normally the device group of your Autopilot device preparation profile |
+| An Entra ID device group for the client script | Normally the device group of your Autopilot device preparation policy |
 
 ```powershell
 winget install -e --id Microsoft.AzureCLI
@@ -61,8 +61,25 @@ Insights logs go to Log Analytics, where the first 5 GB per billing account per 
    - uploaded it to Intune as a platform script (SYSTEM, 64-bit), added your group to its
      assignments (existing assignments stay), and deleted the local copy.
 
-5. In your device preparation profile, select the platform script under the scripts allowed during
-   deployment (step 9.4 below). The deploy script does not change the profile.
+5. Run the real test before you select the script (item 6). The deploy script's own test sends a
+   wrongly signed request, which the function rejects before it uses Storage or Graph. So it does
+   not prove the storage role or the Graph permission, and both can take a while to become active
+   (see step 8).
+6. With `-AssignToGroupName` the local copy, and with it the key and the secret, is gone (without
+   it, the values are in that copy). Read them back, then run the block in
+   [step 8](#8-test-without-a-device) from the `$payload =` line on:
+
+```powershell
+$rg     = 'rg-autopilot-registration'   # "Resource group" in the deploy log
+$app    = '<function app name>'         # "Function App" in the deploy log
+$url    = '<function URL>'              # "Function URL" at the end of the deploy log
+$secret = az functionapp config appsettings list --name $app --resource-group $rg `
+              --query "[?name=='AUTOPILOT_SHARED_SECRET'].value" -o tsv
+$key    = az functionapp keys list --name $app --resource-group $rg --query functionKeys.default -o tsv
+```
+
+7. In your device preparation policy, select the platform script under the scripts allowed during
+   deployment (step 9.4 below). The deploy script does not change the policy.
 
 Leave out `-AssignToGroupName` if you prefer to upload the client script yourself (step 9 below).
 
@@ -72,6 +89,7 @@ Leave out `-AssignToGroupName` if you prefer to upload the client script yoursel
 | `-ResourceGroupName` | `rg-autopilot-registration` |
 | `-NamePrefix` | `apreg` (names become `func-apreg-<hash>` and `stapreg<hash>`) |
 | `-FunctionAppName`, `-StorageAccountName` | derived from the prefix |
+| `-NonceTableName` | `AutopilotNonces` |
 | `-PlatformScriptName` | `Autopilot - Register corporate identifier` |
 | `-OutputFolder` | `%USERPROFILE%\AutopilotRegistration` |
 | `-RotateSecret` | keep the current secret; with this switch a new one is set (upload the new client script afterwards) |
@@ -158,7 +176,7 @@ az role assignment create --assignee-object-id $principalId --assignee-principal
 ## 6. App settings
 
 Generate a shared secret (at least 32 random bytes) and store the same value in the client later.
-The secret ends up on the command line here; if your organisation audits command lines, use
+The secret ends up on the command line here; if your organization audits command lines, use
 `--settings @settings.json` with a temporary file instead (the deploy script does that).
 
 ```powershell
@@ -180,13 +198,26 @@ For production, consider a Key Vault reference for `AUTOPILOT_SHARED_SECRET`.
 
 ## 7. Deploy
 
-Run this from the root folder of the repository.
+Run this from the root folder of the repository, in PowerShell 7. Windows PowerShell 5.1
+`Compress-Archive` writes the paths in the zip with backslashes (`RegisterAutopilot\function.json`).
+The Linux host of Flex Consumption then finds no functions, and the URL returns 404. PowerShell 7
+writes them with `/` (`RegisterAutopilot/function.json`).
 
 ```powershell
 Compress-Archive -Path .\function\* -DestinationPath .\function.zip -Force
+
+# Check: every path in the zip uses /, none uses a backslash
+$zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path .\function.zip))
+$zip.Entries.FullName; $zip.Dispose()
+
 az functionapp deployment source config-zip --name $app --resource-group $rg --src .\function.zip
+az functionapp function list --name $app --resource-group $rg --query "[].name" -o tsv
 $key = az functionapp keys list --name $app --resource-group $rg --query functionKeys.default -o tsv
 ```
+
+The paths must look like `RegisterAutopilot/function.json`, and the function list must show
+`RegisterAutopilot`. If it shows nothing, the host found no functions: build the zip again in
+PowerShell 7 and deploy it again.
 
 ## 8. Test without a device
 
@@ -198,7 +229,7 @@ afterwards (Devices > Enrollment > Corporate device identifiers).
 ```powershell
 $url = "https://$(az functionapp list --resource-group $rg --query "[?name=='$app'].defaultHostName" -o tsv)/api/autopilot/register"
 $payload = '{"manufacturer":"Contoso","model":"Test Model","serialNumber":"TEST-0001","timestampUtc":"' +
-           [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss') + 'Z","nonce":"' + [guid]::NewGuid() + '"}'
+           [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss', [cultureinfo]::InvariantCulture) + 'Z","nonce":"' + [guid]::NewGuid() + '"}'
 $hmac = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($secret))
 $sig  = ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($payload)) | ForEach-Object { $_.ToString('x2') }) -join ''
 Invoke-RestMethod -Method Post -Uri $url -Headers @{ 'x-functions-key' = $key } -ContentType 'application/json' `
@@ -222,22 +253,53 @@ the same body twice returns `replayed_nonce`; changing one character of the payl
 1. Copy `client/Register-CorporateIdentifier.ps1` and fill in the Settings block: function URL,
    function key and shared secret. The script stops with an error while placeholders are
    left.
-2. Intune admin center > Devices > Windows > Scripts and remediations > Platform scripts > Add:
+2. Intune admin center > **Devices** > **Windows** > **Scripts and remediations** >
+   **Platform scripts** > **Add** > **Windows 10 and later**:
    - Run this script using the logged on credentials: **No** (runs as SYSTEM)
+   - Enforce script signature check: **No** (the script is not signed; with **Yes** it must be signed
+     by a trusted publisher)
    - Run script in 64-bit PowerShell host: **Yes**
-3. Assign it to the device group of your Autopilot device preparation profile. You can also assign
+3. Assign it to the device group of your Autopilot device preparation policy. You can also assign
    it to existing Windows devices, so they are known as corporate devices before they are reset.
-4. In the device preparation profile, select the script under the scripts allowed during deployment.
+4. In the device preparation policy, select the script under the scripts allowed during deployment.
    Only selected scripts run during the deployment; other scripts assigned to the device group run
    after it ([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/overview)).
 
 The script logs to `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\Register-CorporateIdentifier.log`.
 
+No device group or device preparation policy yet? Create the device group as described in
+[FULL-CHAIN-SETUP.md](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md#1-groups)
+step 1 and the policy as in [step 12](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md#12-device-preparation-policy)
+there, then do items 3 and 4 above.
+
+**When the client gives up during the deployment.** After all attempts, or when the function rejects
+the request, the client exits with 1. For a script selected in the device preparation policy that
+means: "If a PowerShell script fails, then the deployment fails at this point"
+([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/tutorial/user-driven/entra-join-workflow)).
+Win32, Microsoft Store and Enterprise App Catalog apps selected in the policy are installed after
+the scripts, so they are not installed either. The user sees the failure page with **Retry**. With
+**Allow users to skip setup after multiple attempts** on **Yes** the page also has **Continue
+anyway**, which lets the deployment fail, signs the user in and goes to the desktop
+([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/tutorial/user-driven/entra-join-autopilot-policy)).
+Make sure the function passes step 8 before you select the script.
+
+**How long the client can take.** It makes `$MaxRetries` attempts (default 5), `$RetryDelay` seconds
+apart (default 30), and gives each attempt `$RequestTimeoutSec` seconds (default 240). An HTTP
+request to Azure Functions gets at most 230 seconds to answer
+([Microsoft Learn](https://learn.microsoft.com/azure/azure-functions/functions-scale)), so the
+client gives up after at most 5 x 240 s + 4 x 30 s = 1,320 seconds, about 22 minutes.
+**Minutes allowed before showing installation error** in the device preparation policy applies to
+the whole deployment, not to one script or app (15 to 720 minutes).
+In the [full chain](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md),
+the three platform scripts together can take up to about 46 minutes in the worst case: naming about
+22 minutes, registration about 22 minutes and staging 1.5 minutes. Set **Minutes allowed before
+showing installation error** to that plus the time of the apps selected in the policy.
+
 ---
 
 # Check that it works
 
-1. Reset or provision a test device through your Autopilot device preparation profile.
+1. Reset or provision a test device through your Autopilot device preparation policy.
 2. On the device, open
    `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\Register-CorporateIdentifier.log`.
    The last lines show `Device registered as corporate identifier.` or `Device was already registered`.
@@ -264,8 +326,11 @@ traces
 - **Function key:** `az functionapp keys set --name <app> --resource-group <rg> --key-type functionKeys --key-name default`
   (a new value is generated), then upload the client script with the new key.
 
-Devices that run the old script between the two steps get `invalid_request` and log it; they register
-on their next run.
+Devices that run the old script between the two steps are rejected: the client logs the HTTP status
+and exits with 1. A device that is already in use registers on its next run. A device in the middle
+of a deployment fails that deployment (see step 9, "When the client gives up during the
+deployment"). So rotate outside the hours when devices are deployed, and use `-RotateSecret`
+together with `-AssignToGroupName`, so the same run also updates the platform script.
 
 # Troubleshooting
 
@@ -276,7 +341,7 @@ on their next run.
 | `invalid_request` from a device | Wrong key or secret in the client, or device clock more than 15 minutes off |
 | `az storage table create` or the Function App fails | An Azure Policy that forbids shared key access on storage accounts |
 | "The selected region is currently not accepting new customers" | Pick another region with `-Location`, for example `swedencentral` or `northeurope`, and run the script again |
-| "SubscriptionNotFound" on a brand-new subscription | Resource providers are not registered yet; the deploy script registers them, by hand: `az provider register --namespace Microsoft.Web` (and Microsoft.Storage, Microsoft.Insights, Microsoft.OperationalInsights) |
+| `MissingSubscriptionRegistration` on a brand-new subscription | Resource providers are not registered yet ([Microsoft Learn](https://learn.microsoft.com/azure/azure-resource-manager/troubleshooting/error-register-resource-provider)); the deploy script registers them, by hand: `az provider register --namespace Microsoft.Web` (and Microsoft.Storage, Microsoft.Insights, Microsoft.OperationalInsights) |
 | The script will not start after download | Run `Unblock-File`, or check the execution policy |
 
 The request ID from the client log or the HTTP response finds every step in Application Insights

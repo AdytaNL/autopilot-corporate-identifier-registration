@@ -10,12 +10,12 @@ certificate.
 ## Why
 
 Intune keeps a list of corporate device identifiers: for Windows, the manufacturer, model and serial
-number of each device. When a device with a matching identifier enrolls, Intune marks it as corporate
+number of each device. When a device with a matching identifier enrols, Intune marks it as corporate
 ([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
 
 Ways to fill that list:
 
-- **In the Intune admin center:** upload a CSV file with manufacturer, model and serial number, one
+- **In the Intune admin centre:** upload a CSV file with manufacturer, model and serial number, one
   device per row, up to 10 files. Manual entry is not available for Windows identifiers. For more
   data, Microsoft recommends PowerShell or the Graph API
   ([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
@@ -29,6 +29,8 @@ Ways to fill that list:
 
 This project keeps the privileged part off the device. The device only proves that its request is
 fresh and signed with the shared secret; the function, with a managed identity, does the Graph call.
+Think of it as a front desk: the device fills in a form and signs it, but the key to the records room
+stays behind the counter.
 
 ```
 Device (platform script, SYSTEM)
@@ -47,6 +49,40 @@ Azure Function (Flex Consumption, PowerShell 7.6, system-assigned managed identi
 Intune: Devices > Enrollment > Corporate device identifiers
 ```
 
+## What a registration looks like
+
+The first time a device goes through device preparation, it registers itself as a corporate device.
+The function searches for its identifier, finds nothing, imports it and answers
+`autopilot_import_completed`. In Application Insights, that request reads as one short story under one
+request ID: `request.received`, `nonce.accepted`, `request.validated`, `graph.import.started` and
+`request.completed`, with the Graph calls (`graph.request`, `graph.response`) in between.
+
+The second time the same device comes by, for example after a reset, the function recognises it by
+manufacturer, model and serial number. The search finds the identifier, the log says
+`lookup.imported`, and the answer is `autopilot_already_imported`. Nothing is written to Intune; the
+device simply carries on with its deployment.
+
+On the device, `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\Register-CorporateIdentifier.log`
+holds the response code, the request ID and the identifier, so you can pick up the same request in
+Application Insights with the query under [Design notes](#design-notes).
+
+In my test setup, that log read like this. Times are in UTC; the serial number is replaced by
+`<serial>` and the line with the request ID is left out:
+
+```
+2026-12-13 16:01:17 [INFO] [SYSTEM] Response code      : autopilot_import_completed
+2026-12-13 16:01:17 [INFO] [SYSTEM] Identifier         : MICROSOFTCORPORATION,VIRTUALMACHINE,<serial>
+2026-12-13 16:01:17 [INFO] [SYSTEM] Device registered as corporate identifier.
+2026-12-13 16:22:18 [INFO] [SYSTEM] Response code      : autopilot_already_imported
+2026-12-13 16:22:18 [INFO] [SYSTEM] Device was already registered - nothing to do.
+```
+
+The script started at 16:01:12 and had its answer at 16:01:17: five seconds, at the first attempt.
+The identifier is manufacturer, model and serial number; the test device is a virtual machine, hence
+`MICROSOFTCORPORATION,VIRTUALMACHINE`. Twenty minutes later the script ran again and the function
+recognised the device at once: `autopilot_already_imported`, nothing to do. Later that evening,
+exactly the same happened. The first run does the work; every run after that just nods.
+
 ## What is on the device, and what it can do
 
 The client script contains the function URL, the function key and the shared HMAC secret. These are
@@ -56,7 +92,8 @@ whether that identifier was new or already known, and returns it. Nothing in Int
 deleted with them. Every request is logged with a request ID; accepted requests also with manufacturer,
 model and serial number.
 
-Be clear about what that one thing means. Anyone who extracts the function key and the secret (a local administrator on a
+Be clear about what that one thing means. Anyone who extracts the function key and the secret (a
+local administrator on a
 managed device, or anyone who can read platform scripts in Intune) can register a device of their
 own as corporate. So:
 
@@ -75,7 +112,7 @@ and Owner rights on its resource group to the people who already manage Intune.
 
 Microsoft Learn: "Windows corporate identifiers only apply at enrollment time." The client runs as a
 platform script during the device preparation deployment, after the device has enrolled. The
-identifier it adds is there for the device's next enrollment, for example after a reset.
+identifier it adds is there for the device's next enrolment, for example after a reset.
 
 Device preparation only requires corporate identifiers "if you use Intune enrollment restrictions to
 block personal device enrollments"
@@ -85,9 +122,49 @@ personal devices later.
 
 Existing devices can run the same script, so they are in the list before their next reset.
 
+**Keeping personal devices blocked.** As a platform script, the client runs after enrolment, so a
+new device enrols before it is in the list. With personal device enrolment blocked, it can't
+enrol. To keep the block on, call the client earlier: run it from an answer file (unattend.xml) in
+the specialize pass of Windows Setup, which runs commands as SYSTEM
+([Microsoft Learn](https://learn.microsoft.com/windows-hardware/customize/desktop/unattend/microsoft-windows-deployment-runsynchronous-runsynchronouscommand-path)).
+The device is then in the list before the user signs in, and enrols as corporate. This needs an
+image with your answer file and a network connection during Windows Setup. The lab setup in
+[FULL-CHAIN-SETUP](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md)
+allows personal enrolment and runs the client as a platform script.
+
 Corporate identifiers need Windows 11 22H2/23H2 with build 22621.3374 / 22631.3374 or later, or
 Windows 10 22H2 build 19045.4598 or later
 ([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
+
+## The full chain
+
+This repository is one part of a zero-touch setup for Windows Autopilot device preparation. Each part
+works on its own. Used together, this is what runs in each phase:
+
+| Phase | What runs | How it reaches the device | What it calls |
+|---|---|---|---|
+| **1. OOBE** (device preparation, before the desktop) | `Register-CorporateIdentifier.ps1` ([autopilot-corporate-identifier-registration](https://github.com/AdytaNL/autopilot-corporate-identifier-registration)) | Platform script, **selected** in the device preparation policy | Azure Function: adds the device as a corporate identifier |
+| | `Set-ComputerName.ps1` ([intune-naming-authority](https://github.com/AdytaNL/intune-naming-authority)) | Platform script, **selected** | Azure Function: claims a unique computer name. The new name takes effect at the restart in phase 3 |
+| | `Invoke-SetStaging.ps1` ([intune-staging-category](https://github.com/AdytaNL/intune-staging-category)) | Platform script, **selected** | Automation runbook webhook, `Set`: the device gets the category `Staging` |
+| | AutopilotOverlay ([autopilot-overlay](https://github.com/AdytaNL/autopilot-overlay)) and the apps that must be there before the first sign-in, for example Microsoft 365 Apps | Win32 apps, **selected** | |
+| **2. First sign-in** | AutopilotOverlay: a full-screen status screen that waits until every check in `overlay.ini` is green | Already installed in phase 1 | |
+| | The apps the overlay waits for, for example a browser and TriggerWHfB ([trigger-whfb](https://github.com/AdytaNL/trigger-whfb)) | Assigned to the device group, **not selected**, and **without** the `Staging` filter | |
+| **3. All checks green** | AutopilotOverlay | | Runbook webhook `Clear` (`[StagingWebhook]`): the category `Staging` is removed. Then one restart |
+| | Apps that can wait | Assigned with the `Staging` filter in Exclude mode | Arrive at the next check-in after `Clear` |
+| **4. After the restart** | TriggerWHfB starts the Windows Hello for Business setup as soon as the user has a PRT. The overlay has removed itself | | |
+
+Only the apps and scripts that are selected in the device preparation policy run during OOBE. Other
+apps and scripts assigned to the device group install after the deployment
+([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/overview#enrollment-time-grouping)).
+An app the overlay waits for must not get the `Staging` filter: it would only arrive after `Clear`,
+and `Clear` is only sent once that app is there.
+
+Set the parts up in this order: registration, naming authority, staging category, TriggerWHfB, and
+the overlay last, because its `overlay.ini` needs the `Staging` webhook URL and the marker of
+TriggerWHfB.
+
+Step by step for the whole chain, including the groups, the assignments and the device preparation
+policy: [FULL-CHAIN-SETUP.md](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md).
 
 ## Repository layout
 
@@ -128,9 +205,10 @@ docs/
     -AssignToGroupName '<device group name>'
 ```
 
-It creates the Azure resources, grants the permissions, deploys and tests the function, fills in the
-client script, uploads it to Intune and assigns it to the group. Then select the script in your
-device preparation profile. Details: [docs/SETUP.md](docs/SETUP.md#option-a-one-script).
+It creates the Azure resources, grants the permissions, deploys the function and checks that it
+rejects a wrongly signed request, fills in the client script, uploads it to Intune and assigns it to
+the group. Then run the real test and select the script in your device preparation policy. Details:
+[docs/SETUP.md](docs/SETUP.md#option-a-one-script).
 
 **Option B: by hand.** Every step with the commands: [docs/SETUP.md](docs/SETUP.md#option-b-by-hand).
 
@@ -147,6 +225,20 @@ device preparation profile. Details: [docs/SETUP.md](docs/SETUP.md#option-a-one-
 Every response contains `success`, `code` and `requestId`; the `X-Request-Id` header carries the same
 ID. A successful response also contains `identifier`. The client retries on 5xx, 408, 429 and network
 errors, and stops on any other 4xx.
+
+**If every attempt fails, or the function rejects the request,** the client exits with 1 and Intune
+reports the platform script as failed. For a script selected in the device preparation policy, that
+fails the whole deployment. Microsoft Learn: "If a PowerShell script fails, then the deployment fails
+at this point." Win32, Microsoft Store and Enterprise App Catalog apps selected in the policy come
+after the scripts, so they are not installed either
+([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/tutorial/user-driven/entra-join-workflow)).
+The user sees the failure page with a **Retry** button. With **Allow users to skip setup after
+multiple attempts** on **Yes** there is also a **Continue anyway** button, which lets the deployment
+fail, signs the user in and goes to the desktop
+([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/tutorial/user-driven/entra-join-autopilot-policy)).
+Make sure the function passes the test in [docs/SETUP.md](docs/SETUP.md#8-test-without-a-device)
+before you select the script. After Option A, SETUP shows how to read the key and the secret back
+for that test.
 
 ## Design notes
 
@@ -182,6 +274,6 @@ traces
 - Uses the Graph beta endpoint `deviceManagement/importedDeviceIdentities`. Microsoft notes that beta
   APIs change more often than v1.0.
 
-## License
+## Licence
 
 MIT. See [LICENSE](LICENSE).
