@@ -246,6 +246,7 @@ while ($attempt -lt $MaxRetries -and -not $success) {
         }
         else {
             Log-Warning "Unexpected response code: $code"
+            if ($attempt -lt $MaxRetries) { Start-Sleep -Seconds $RetryDelay }
         }
     }
     catch {
