@@ -21,11 +21,11 @@ Ways to fill that list:
   device per row, up to 10 files. Manual entry is not available for Windows identifiers. For more
   data, Microsoft recommends PowerShell or the Graph API
   ([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
-- **With a community script:** Andrew Taylor's community edition of `Get-WindowsAutopilotInfo`
-  ([andrew-s-taylor/WindowsAutopilotInfo](https://github.com/andrew-s-taylor/WindowsAutopilotInfo))
-  can add corporate identifiers (`-Identifier`) and can sign in with an app registration (an app
-  secret or a certificate). Run from a small wrapper during deployment, it adds every device
-  automatically.
+- **With an existing script:** Microsoft's official `Get-WindowsAutopilotInfo`
+  ([PowerShell Gallery](https://www.powershellgallery.com/packages/Get-WindowsAutopilotInfo)) uploads
+  the hardware hash and serial number, not corporate identifiers, and can sign in with an app
+  registration. It has forks, and one of them adds corporate identifiers. Wrapped in a small script,
+  that fork puts every device on the list during deployment. That is the route I used myself.
 - **The catch:** with an app-based sign-in, a credential with write access to Intune ends up on every
   device that runs the script.
 
