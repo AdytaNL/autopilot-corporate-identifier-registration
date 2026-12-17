@@ -4,18 +4,37 @@
 
 **Devices that go through Windows Autopilot device preparation add themselves to Intune's corporate
 device identifiers, without Intune credentials on the device.**
-A small client script reads manufacturer, model and serial number, signs the request and sends it to
-an Azure Function. The function checks the request and imports the device as a corporate identifier
-in Intune, using its own managed identity. The device never holds a Graph token, an app secret or a
-certificate.
+
+**Jump to:** [Quick start](#quick-start) ·
+[Setup, step by step](docs/SETUP.md) ·
+[Settings](docs/SETUP.md#6-app-settings) ·
+[Deploy with one script](docs/SETUP.md#option-a-one-script) ·
+[Test without a device](docs/SETUP.md#8-test-without-a-device) ·
+[Route at a glance](#route-at-a-glance) ·
+[HTTP contract](#http-contract) ·
+[Security](#what-is-on-the-device-and-what-it-can-do) ·
+[Design notes](#design-notes)
 
 ## Why
 
-Intune keeps a list of corporate device identifiers: for Windows, the manufacturer, model and serial
-number of each device. When a device with a matching identifier enrols, Intune marks it as corporate
-([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
+Picture this. You move from classic Windows Autopilot to Autopilot device preparation. Setup gets
+faster and simpler. And you decide to block personal Windows devices in Intune, because nobody should
+be able to enrol their home PC into your Intune.
 
-Ways to fill that list:
+Then you notice something. With classic Autopilot, you registered every device up front with its
+hardware hash, and Intune knew it was yours. Device preparation doesn't need that registration. Nice:
+one less chore. But it also means Intune no longer knows in advance which devices are yours.
+
+So Intune needs another way to recognise them: a list. Intune calls it **corporate device
+identifiers**. For a Windows device, each entry holds three things: the manufacturer, the model and
+the serial number. A made-up entry would look like "Contoso, Laptop 7, ABC123". When a device with a
+matching identifier enrols, Intune marks it as corporate
+([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
+For a device set up with device preparation, Intune checks the list at the moment the device enrols.
+If it is on the list, it counts as corporate at that moment. If it isn't, it counts as personal.
+Once you block personal enrolment, a personal device is refused. So the list becomes the front door.
+
+Somebody has to keep that list up to date. These are the usual ways:
 
 - **In the Intune admin centre:** upload a CSV file with manufacturer, model and serial number, one
   device per row, up to 10 files. Manual entry is not available for Windows identifiers. For more
@@ -25,14 +44,219 @@ Ways to fill that list:
   ([PowerShell Gallery](https://www.powershellgallery.com/packages/Get-WindowsAutopilotInfo)) uploads
   the hardware hash and serial number, not corporate identifiers, and can sign in with an app
   registration. It has forks, and one of them adds corporate identifiers. Wrapped in a small script,
-  that fork puts every device on the list during deployment. That is the route I used myself.
-- **The catch:** with an app-based sign-in, a credential with write access to Intune ends up on every
-  device that runs the script.
+  that fork puts every device on the list during deployment. That is the route I used myself, and it
+  works.
 
-This project keeps the privileged part off the device. The device only proves that its request is
-fresh and signed with the shared secret; the function, with a managed identity, does the Graph call.
-Think of it as a front desk: the device fills in a form and signs it, but the key to the records room
-stays behind the counter.
+The catch with that second route: to run without anyone typing a password, the script signs in with
+an app registration. So every device that runs it carries a credential, an app secret or a
+certificate, with write access to Intune. Pull it off one laptop, and you have write access to Intune.
+
+This project makes the list keep itself up to date, without that credential on any laptop. Every laptop that
+goes through setup puts itself on the list. Your existing devices can do the same.
+
+## When the identifier is used
+
+Intune looks at the list at one moment: when the device enrols. Microsoft puts it plainly: "Windows
+corporate identifiers only apply at enrollment time." The script runs during the device preparation
+deployment, just after that moment. So the entry it adds counts from the device's next enrolment, for
+example after a reset.
+
+With personal enrolment allowed, as in the lab setup in
+[FULL-CHAIN-SETUP](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md),
+that order doesn't matter. After enrolment, Intune's normal Windows rules decide ownership, and for a
+device preparation deployment that is corporate
+([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
+The device enrols, gets set up and lands on the list.
+
+It matters on the day you block personal devices. Device preparation only requires corporate
+identifiers "if you use Intune enrollment restrictions to block personal device enrollments"
+([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/overview)). From then on,
+a device has to be on the list before it enrols. So before you switch the block on, let the list fill
+up: every device that has been through setup with this script is on it, and existing devices can run
+the same script to add themselves. For brand-new laptops after that, there are two recipes:
+
+1. **Run the script from your own image.** Call it from an answer file (unattend.xml) in the
+   specialize pass of Windows Setup, which runs commands as SYSTEM
+   ([Microsoft Learn](https://learn.microsoft.com/windows-hardware/customize/desktop/unattend/microsoft-windows-deployment-runsynchronous-runsynchronouscommand-path)).
+   The device is then on the list before the user signs in, and enrols as corporate. This needs an
+   image with your answer file and a network connection during Windows Setup. The function URL,
+   function key and shared secret then sit in that image too, so guard the image the way you guard
+   the script.
+2. **Use Microsoft's device association.**
+   [Device association](https://learn.microsoft.com/autopilot/device-preparation/device-association/overview)
+   binds a device to your tenant before it enrols, backed by the TPM. You export each device's
+   details during OOBE and upload them to Intune, and the device enrols as corporate even with
+   personal enrolment blocked. It gets brand-new hardware past the block without an image of your
+   own. This Function fills the list by itself, with no export and no upload per device. The two
+   complement each other.
+
+Corporate identifiers need Windows 11 22H2/23H2 with build 22621.3374 / 22631.3374 or later, or
+Windows 10 22H2 build 19045.4598 or later
+([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
+
+## The idea: a counter at the town hall
+
+Think of a counter at the town hall. You don't walk into the archive yourself. You fill in a form,
+sign it and hand it over the counter. The clerk checks it and files it in the archive for you.
+
+In this project, the laptop is the visitor. The clerk is an **Azure Function**: a small piece of
+code in Azure that answers web requests. Mine has one job. It checks a laptop's form and puts that
+laptop on the corporate identifier list.
+
+To reach the counter, you need an entry ticket: the **function key**, which every laptop shares.
+Azure checks it before the clerk sees anything. It gets you into the queue, nothing more. The clerk
+decides from your signature whether the form is genuine.
+
+Only the clerk goes into the archive, and he carries no password of his own for it. Azure recognises
+him by his staff badge, a **managed identity**, and opens the door for him. There is no secret for you
+to store, copy or renew. You give that badge one permission, and the Function writes to the list as
+itself. The laptop never touches Graph. It only hands in a form.
+
+## How it works, step by step
+
+### 1. The laptop fills in the form
+
+On the laptop, the work is done by a **platform script**: a PowerShell script that Intune delivers
+to the device. You select it in your Autopilot device preparation policy, so it runs during setup,
+as SYSTEM. It does four things.
+
+1. **It reads which device it is.** It asks Windows (WMI) for the manufacturer, the model and the
+   serial number.
+2. **It checks that the serial number is real.** Some hardware ships with a placeholder instead of a
+   serial number, text like `To Be Filled By O.E.M.` or `Default String`. Such text doesn't say which
+   device it is, so the script refuses placeholders and stops.
+3. **It fills in the form.** It puts the three values in a small piece of JSON, together with the
+   current time in UTC and a random code. That random code is a **nonce**, a "number used once": a
+   fresh GUID for every request.
+4. **It signs the form and hands it in.** The signature uses **HMAC**. The laptop and the Function
+   share one secret. The laptop runs the form and that shared secret through a calculation, and out
+   comes a long code: the signature. The Function does the same calculation on the form it receives.
+   If both codes match, the sender knew the shared secret and nobody changed the form on the way.
+   Change ABC123 to ABC124, and the codes no longer match.
+
+None of this needs an extra PowerShell module, so there is nothing to download during setup.
+
+**What you see:** the log on the device,
+`C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\Register-CorporateIdentifier.log`, shows the
+three values the script read.
+
+### 2. At the counter: three checks
+
+The clerk checks every form before filing it. The cheap checks come first, so a bad form costs as
+little as possible.
+
+1. **Is the date on the form recent?** If the time in the form is more than 15 minutes off, in
+   either direction, the Function refuses the request.
+2. **Does the signature match?** The entry ticket says nothing about the form itself. Without a
+   matching signature, nothing is processed. The Function compares the two codes in a way that
+   always takes the same time, so the response time gives nobody a hint about how close a guess was.
+3. **Has this form been handed in before?** The clerk keeps a register of every nonce seen so far,
+   in a small table in Azure Table Storage. He doesn't look the nonce up first. He tries to add it.
+   If it is already there, Table Storage refuses, and that refusal is the check. Even if two copies of
+   the same form arrive at the same moment, only one gets in. The clerk uses his staff badge for this
+   register too, so the register needs no storage password either.
+
+Put the three together and see what an intercepted form is worth. Send it again two minutes later,
+and the nonce is already in the register. Wait an hour, and the date is too old. Change the serial
+number or the time, and the signature no longer matches. Refused, every time.
+
+Only when all three checks pass does the Function ask for a Graph token.
+
+### 3. Filing it: the device lands on the list
+
+First, the clerk tidies up the values. Everything goes to upper case, and only letters and digits
+stay. "Microsoft Corporation" becomes `MICROSOFTCORPORATION`, and a serial number written as
+"abc-123" becomes `ABC123`. So the same laptop always produces exactly the same entry, and a second
+run finds that entry instead of adding a near-copy.
+
+Then the Function asks Graph: do you already know this device? If not, it adds the device, and it
+never overwrites an existing entry. If yes, it adds nothing to the list. Either way, the laptop hears
+back that it succeeded: `autopilot_import_completed` for a new entry, `autopilot_already_imported`
+for a known one.
+
+**What you see:** in the Intune admin centre, under Devices > Enrollment > Corporate device
+identifiers, the device is in the list as manufacturer, model and serial number.
+
+### 4. When the counter doesn't answer
+
+Networks hiccup, so the laptop doesn't give up after one try. It makes up to five attempts, 30
+seconds apart, and waits up to four minutes for each answer. That is slightly longer than Azure
+itself keeps a web request open, so the laptop never gives up before Azure does.
+
+Every attempt fills in a fresh form, with a new nonce and a new time. That matters in one tricky
+case: a request times out on the laptop, but it actually got through to Azure. The next attempt is not a
+replay, because it is a new form. The Function finds the device already on the list and answers
+"already imported". Nothing is added twice.
+
+If every attempt fails, the script fails the setup on purpose, after about 22 minutes at most. A
+clear failure is better than a device that silently isn't on the list. What the user then sees is
+under [HTTP contract](#http-contract).
+
+## What a registration looks like
+
+In my lab, during a full device preparation run on a virtual machine, the log on the device read like
+this. Times are in UTC; the serial number is replaced by `<serial>` and the line with the request ID
+is left out:
+
+```
+2026-12-13 16:01:17 [INFO] [SYSTEM] Response code      : autopilot_import_completed
+2026-12-13 16:01:17 [INFO] [SYSTEM] Identifier         : MICROSOFTCORPORATION,VIRTUALMACHINE,<serial>
+2026-12-13 16:01:17 [INFO] [SYSTEM] Device registered as corporate identifier.
+2026-12-13 16:22:18 [INFO] [SYSTEM] Response code      : autopilot_already_imported
+2026-12-13 16:22:18 [INFO] [SYSTEM] Device was already registered - nothing to do.
+```
+
+The script started at 16:01:12 and had its answer at 16:01:17: five seconds, on the first attempt.
+The identifier is manufacturer, model and serial number; the device is a virtual machine, hence
+`MICROSOFTCORPORATION,VIRTUALMACHINE`. Twenty minutes later the script ran again and the Function
+recognised the device at once by manufacturer, model and serial number: `autopilot_already_imported`,
+nothing written to Intune. Later that evening, exactly the same thing happened again. The first run does the
+work; every run after that just nods.
+
+In production, an identifier the Function wrote in its tidied-up form shows the status **Enrolled**
+in Intune's list: Microsoft's word for a device that has completed enrolment. So Intune recognises
+the entries the Function writes. And on every deployment, the deploy script hands in a wrongly signed
+form on purpose and only finishes when the Function refuses it, so you know the signature check is on.
+
+The log on the device also holds the request ID, so you can follow the same request in Application
+Insights with the query under [Design notes](#design-notes).
+
+## What is on the device, and what it can do
+
+Every setup has a weak spot, and you should know where this one is. Nothing on the laptop can sign
+in to Intune or Graph. The client script does contain three things: the function URL, the function
+key and the shared HMAC secret. These are narrowly scoped secrets, not a Graph credential. With them,
+someone can do exactly one thing: ask the Function to add a manufacturer/model/serial combination as
+a corporate identifier. The answer says whether that identifier was new or already known, and
+returns it. Nothing in Intune can be changed or deleted with them. Every request is logged with a
+request ID; accepted requests are also logged with manufacturer, model and serial number.
+
+Be clear about what that one thing means. Anyone who extracts the function key and the secret (a
+local administrator on a managed device, or anyone who can read platform scripts in Intune) can
+register a device of their own as corporate. So:
+
+- treat them like any other secret: rotate them (see [docs/SETUP.md](docs/SETUP.md#rotate-the-keys))
+  and keep them out of source control;
+- limit who can read platform scripts in Intune;
+- check new corporate identifiers now and then; the logs show every registration.
+
+The managed identity holds `DeviceManagementServiceConfig.ReadWrite.All`, the permission the Graph
+import action requires. That permission covers more than corporate identifiers: Microsoft describes it as
+"Intune service properties including device enrollment and third party service connection
+configuration" ([Microsoft Graph permissions reference](https://learn.microsoft.com/graph/permissions-reference)). Anyone who can deploy code to the Function App can use it, so limit Contributor
+and Owner rights on its resource group to the people who already manage Intune.
+
+## What you can do now
+
+Remember that CSV you had to build for every new laptop? It's gone. Every laptop you set up puts
+itself on the list in seconds, and your existing devices can do the same. A device that comes
+back is recognised, and nothing is added twice. No Intune or Graph credential sits on a single
+laptop. And on the day you block personal devices, your list is ready, and you know which recipe
+gets tomorrow's brand-new laptops through.
+
+The rest of this page is the reference for building it.
+
+## Route at a glance
 
 ```
 Device (platform script, SYSTEM)
@@ -50,93 +274,6 @@ Azure Function (Flex Consumption, PowerShell 7.6, system-assigned managed identi
         v
 Intune: Devices > Enrollment > Corporate device identifiers
 ```
-
-## What a registration looks like
-
-The first time a device goes through device preparation, it registers itself as a corporate device.
-The function searches for its identifier, finds nothing, imports it and answers
-`autopilot_import_completed`. In Application Insights, that request reads as one short story under one
-request ID: `request.received`, `nonce.accepted`, `request.validated`, `graph.import.started` and
-`request.completed`, with the Graph calls (`graph.request`, `graph.response`) in between.
-
-The second time the same device comes by, for example after a reset, the function recognises it by
-manufacturer, model and serial number. The search finds the identifier, the log says
-`lookup.imported`, and the answer is `autopilot_already_imported`. Nothing is written to Intune; the
-device simply carries on with its deployment.
-
-On the device, `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\Register-CorporateIdentifier.log`
-holds the response code, the request ID and the identifier, so you can pick up the same request in
-Application Insights with the query under [Design notes](#design-notes).
-
-In my test setup, that log read like this. Times are in UTC; the serial number is replaced by
-`<serial>` and the line with the request ID is left out:
-
-```
-2026-12-13 16:01:17 [INFO] [SYSTEM] Response code      : autopilot_import_completed
-2026-12-13 16:01:17 [INFO] [SYSTEM] Identifier         : MICROSOFTCORPORATION,VIRTUALMACHINE,<serial>
-2026-12-13 16:01:17 [INFO] [SYSTEM] Device registered as corporate identifier.
-2026-12-13 16:22:18 [INFO] [SYSTEM] Response code      : autopilot_already_imported
-2026-12-13 16:22:18 [INFO] [SYSTEM] Device was already registered - nothing to do.
-```
-
-The script started at 16:01:12 and had its answer at 16:01:17: five seconds, at the first attempt.
-The identifier is manufacturer, model and serial number; the test device is a virtual machine, hence
-`MICROSOFTCORPORATION,VIRTUALMACHINE`. Twenty minutes later the script ran again and the function
-recognised the device at once: `autopilot_already_imported`, nothing to do. Later that evening,
-exactly the same happened. The first run does the work; every run after that just nods.
-
-## What is on the device, and what it can do
-
-The client script contains the function URL, the function key and the shared HMAC secret. These are
-narrowly scoped secrets, not a Graph credential. With them, someone can do exactly one thing: ask the
-function to add a manufacturer/model/serial combination as a corporate identifier. The answer says
-whether that identifier was new or already known, and returns it. Nothing in Intune can be changed or
-deleted with them. Every request is logged with a request ID; accepted requests also with manufacturer,
-model and serial number.
-
-Be clear about what that one thing means. Anyone who extracts the function key and the secret (a
-local administrator on a
-managed device, or anyone who can read platform scripts in Intune) can register a device of their
-own as corporate. So:
-
-- treat them like any other secret: rotate them (see [docs/SETUP.md](docs/SETUP.md#rotate-the-keys))
-  and keep them out of source control;
-- limit who can read platform scripts in Intune;
-- look at new corporate identifiers now and then; the logs show every registration.
-
-The managed identity holds `DeviceManagementServiceConfig.ReadWrite.All`, the permission the Graph
-import action requires. That permission covers more than corporate identifiers: Microsoft describes it as
-"Intune service properties including device enrollment and third party service connection
-configuration" ([Microsoft Graph permissions reference](https://learn.microsoft.com/graph/permissions-reference)). Anyone who can deploy code to the Function App can use it, so keep Contributor
-and Owner rights on its resource group to the people who already manage Intune.
-
-## When the identifier is used
-
-Microsoft Learn: "Windows corporate identifiers only apply at enrollment time." The client runs as a
-platform script during the device preparation deployment, after the device has enrolled. The
-identifier it adds is there for the device's next enrolment, for example after a reset.
-
-Device preparation only requires corporate identifiers "if you use Intune enrollment restrictions to
-block personal device enrollments"
-([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/overview)). With this
-script, every device that has gone through deployment is already in the list if you decide to block
-personal devices later.
-
-Existing devices can run the same script, so they are in the list before their next reset.
-
-**Keeping personal devices blocked.** As a platform script, the client runs after enrolment, so a
-new device enrols before it is in the list. With personal device enrolment blocked, it can't
-enrol. To keep the block on, call the client earlier: run it from an answer file (unattend.xml) in
-the specialize pass of Windows Setup, which runs commands as SYSTEM
-([Microsoft Learn](https://learn.microsoft.com/windows-hardware/customize/desktop/unattend/microsoft-windows-deployment-runsynchronous-runsynchronouscommand-path)).
-The device is then in the list before the user signs in, and enrols as corporate. This needs an
-image with your answer file and a network connection during Windows Setup. The lab setup in
-[FULL-CHAIN-SETUP](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md)
-allows personal enrolment and runs the client as a platform script.
-
-Corporate identifiers need Windows 11 22H2/23H2 with build 22621.3374 / 22631.3374 or later, or
-Windows 10 22H2 build 19045.4598 or later
-([Microsoft Learn](https://learn.microsoft.com/intune/device-enrollment/add-corporate-identifiers)).
 
 ## The full chain
 
@@ -162,8 +299,8 @@ An app the overlay waits for must not get the `Staging` filter: it would only ar
 and `Clear` is only sent once that app is there.
 
 Set the parts up in this order: registration, naming authority, staging category, TriggerWHfB, and
-the overlay last, because its `overlay.ini` needs the `Staging` webhook URL and the marker of
-TriggerWHfB.
+the overlay last, because its `overlay.ini` needs the `Staging` webhook URL and the TriggerWHfB
+marker.
 
 Step by step for the whole chain, including the groups, the assignments and the device preparation
 policy: [FULL-CHAIN-SETUP.md](https://github.com/AdytaNL/autopilot-overlay/blob/main/docs/FULL-CHAIN-SETUP.md).
@@ -198,7 +335,14 @@ docs/
 - Rights to create a Function App and a Storage Account, and to grant a Graph application
   permission to a managed identity.
 
+**What it costs.** The Function runs on Flex Consumption, which bills per use. Its monthly free
+grant, shared by all function apps in the subscription, includes 250,000 executions and 100,000 GB-s
+of compute time. Table Storage and the Application Insights logging are billed separately, by usage.
+The links to Microsoft's price pages are in [docs/SETUP.md](docs/SETUP.md#before-you-start-both-options).
+
 ## Quick start
+
+There are two ways to set it up, and both end in the same place.
 
 **Option A: one script.** From PowerShell 7 in the `deploy` folder:
 
@@ -207,9 +351,10 @@ docs/
     -AssignToGroupName '<device group name>'
 ```
 
-It creates the Azure resources, grants the permissions, deploys the function and checks that it
+It creates the Azure resources, grants the permissions, deploys the Function and checks that it
 rejects a wrongly signed request, fills in the client script, uploads it to Intune and assigns it to
-the group. Then run the real test and select the script in your device preparation policy. Details:
+the group. Then run the real test and select the script in your device preparation policy. Selecting
+it remains your call, so you decide when laptops start to depend on it. Details:
 [docs/SETUP.md](docs/SETUP.md#option-a-one-script).
 
 **Option B: by hand.** Every step with the commands: [docs/SETUP.md](docs/SETUP.md#option-b-by-hand).
@@ -228,7 +373,7 @@ Every response contains `success`, `code` and `requestId`; the `X-Request-Id` he
 ID. A successful response also contains `identifier`. The client retries on 5xx, 408, 429 and network
 errors, and stops on any other 4xx.
 
-**If every attempt fails, or the function rejects the request,** the client exits with 1 and Intune
+**If every attempt fails, or the Function rejects the request,** the client exits with code 1 and Intune
 reports the platform script as failed. For a script selected in the device preparation policy, that
 fails the whole deployment. Microsoft Learn: "If a PowerShell script fails, then the deployment fails
 at this point." Win32, Microsoft Store and Enterprise App Catalog apps selected in the policy come
@@ -238,26 +383,30 @@ The user sees the failure page with a **Retry** button. With **Allow users to sk
 multiple attempts** on **Yes** there is also a **Continue anyway** button, which lets the deployment
 fail, signs the user in and goes to the desktop
 ([Microsoft Learn](https://learn.microsoft.com/autopilot/device-preparation/tutorial/user-driven/entra-join-autopilot-policy)).
-Make sure the function passes the test in [docs/SETUP.md](docs/SETUP.md#8-test-without-a-device)
+Make sure the Function passes the test in [docs/SETUP.md](docs/SETUP.md#8-test-without-a-device)
 before you select the script. After Option A, SETUP shows how to read the key and the secret back
 for that test.
 
 ## Design notes
 
 - **No hardware hash.** Device preparation works with corporate identifiers: manufacturer, model and
-  serial number. The client sends the raw WMI values. The function normalises each part to upper
+  serial number. The client sends the raw WMI values. The Function normalises each part to upper
   case and keeps only the letters A-Z and the digits 0-9, then joins the three parts with commas. The
-  same device therefore always gives the same identifier, wherever the client script runs.
-- **Search, then import.** The function searches for that identifier with Graph
+  same device therefore always produces the same identifier, wherever the client script runs.
+- **Search, then import.** The Function searches for that identifier with Graph
   (`searchExistingIdentities`) and imports it only when nothing is found. When the import reports that
-  the identifier was not imported, the function searches again for about ten seconds. If the identifier
+  the identifier was not imported, the Function searches again for about ten seconds. If the identifier
   turns up (for example because a request a moment earlier added it), the answer is
-  `autopilot_already_imported`; otherwise it is `internal_error`.
+  `autopilot_already_imported`; otherwise it is `internal_error`. A known identifier shows in the log
+  as `lookup.imported`.
 - **Deterministic signing.** The client signs the exact payload string and sends it as a string field.
-  The function computes the HMAC over that same string, so signing does not depend on how the runtime
+  The Function computes the HMAC over that same string, so signing does not depend on how the runtime
   re-serialises JSON.
-- **One log channel.** Everything goes through `Write-Information` as JSON with the request ID, so one
-  KQL query shows a full request:
+- **One log channel.** Everything goes through `Write-Information` as JSON with the request ID. A new
+  registration reads as one short story under one request ID: `request.received`, `nonce.accepted`,
+  `request.validated`, `graph.import.started` and `request.completed`, with the Graph calls
+  (`graph.request`, `graph.response`) in between. The log on the device holds the response code, the
+  request ID and the identifier. One KQL query shows a full request:
 
 ```kusto
 traces
@@ -268,13 +417,15 @@ traces
 | order by timestamp asc
 ```
 
-## Limitations
+## Good to know
 
-- Corporate identifiers only (device preparation). Hardware hash import for classic Autopilot is not
-  included.
-- The nonce table keeps one small row per request; clear it now and then if you like.
-- Uses the Graph beta endpoint `deviceManagement/importedDeviceIdentities`. Microsoft notes that beta
-  APIs change more often than v1.0.
+- **Scope.** This project handles corporate identifiers, the list device preparation uses. Importing
+  hardware hashes for classic Autopilot is a different job and not part of this project.
+- **Housekeeping.** The nonce table keeps one small row per request. Clear it now and then if you
+  like.
+- **Graph beta.** The Function uses the Graph beta endpoint `deviceManagement/importedDeviceIdentities`.
+  Microsoft notes that beta APIs change more often than v1.0. Both calls live in one file,
+  `function/shared/Autopilot.ps1`, so that is the place to look if Microsoft changes them.
 
 ## Licence
 
